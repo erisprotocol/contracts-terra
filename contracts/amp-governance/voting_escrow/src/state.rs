@@ -16,6 +16,10 @@ pub struct Config {
     pub logo_urls_whitelist: Vec<String>,
     /// The list of contracts to receive updates on user's lock info changes
     pub push_update_contracts: Vec<Addr>,
+    /// If true, locks can be withdrawn ignoring lock end and deposits are blocked.
+    /// Defaults to false so previously stored configs still deserialize.
+    #[serde(default)]
+    pub assets_unlocked: bool,
 }
 
 /// This structure stores points along the checkpoint history for every vAMP staker.

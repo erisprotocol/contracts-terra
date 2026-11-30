@@ -674,6 +674,7 @@ impl BaseErisTestPackage {
                 &eris::voting_escrow::ExecuteMsg::UpdateConfig {
                     new_guardian: None,
                     push_update_contracts: Some(vec![self.amp_gauges.get_address_string()]),
+                    assets_unlocked: None,
                 },
                 &[],
             )

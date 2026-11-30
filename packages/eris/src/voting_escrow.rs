@@ -86,6 +86,9 @@ pub enum ExecuteMsg {
     UpdateConfig {
         new_guardian: Option<String>,
         push_update_contracts: Option<Vec<String>>,
+        /// If true, users can withdraw their locks ignoring the lock end and deposits are blocked.
+        #[serde(default)]
+        assets_unlocked: Option<bool>,
     },
     /// Set whitelisted logo urls
     SetLogoUrlsWhitelist {
@@ -261,6 +264,9 @@ pub struct ConfigResponse {
     pub logo_urls_whitelist: Vec<String>,
     /// The list of contracts to receive push updates
     pub push_update_contracts: Vec<String>,
+    /// If true, locks can be withdrawn at any time and deposits are blocked
+    #[serde(default)]
+    pub assets_unlocked: bool,
 }
 
 /// This structure describes a Migration message.

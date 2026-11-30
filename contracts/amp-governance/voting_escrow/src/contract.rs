@@ -67,6 +67,7 @@ pub fn instantiate(
         logo_urls_whitelist: msg.logo_urls_whitelist.clone(),
         // makes no sense to set during init, as other contracts might not be deployed yet.
         push_update_contracts: vec![],
+        assets_unlocked: false,
     };
     CONFIG.save(deps.storage, &config)?;
 
@@ -227,7 +228,8 @@ pub fn execute(
         ExecuteMsg::UpdateConfig {
             new_guardian,
             push_update_contracts,
-        } => execute_update_config(deps, info, new_guardian, push_update_contracts),
+            assets_unlocked,
+        } => execute_update_config(deps, info, new_guardian, push_update_contracts, assets_unlocked),
     }
 }
 
@@ -422,6 +424,9 @@ fn receive_cw20(
     assert_token(deps.storage, info.sender)?;
     let sender = deps.api.addr_validate(&cw20_msg.sender)?;
     assert_blacklist(deps.storage, &sender)?;
+    if CONFIG.load(deps.storage)?.assets_unlocked {
+        return Err(ContractError::AssetsUnlocked {});
+    }
 
     match from_binary(&cw20_msg.msg)? {
         Cw20HookMsg::CreateLock {
@@ -558,10 +563,10 @@ fn withdraw(deps: DepsMut, env: Env, info: MessageInfo) -> Result<Response, Cont
         .ok_or(ContractError::LockDoesNotExist {})?;
 
     let cur_period = get_period(env.block.time.seconds())?;
-    if lock.end > cur_period {
+    let config = CONFIG.load(deps.storage)?;
+    if lock.end > cur_period && !config.assets_unlocked {
         Err(ContractError::LockHasNotExpired {})
     } else {
-        let config = CONFIG.load(deps.storage)?;
         let transfer_msg = CosmosMsg::Wasm(WasmMsg::Execute {
             contract_addr: config.deposit_token_addr.to_string(),
             msg: to_json_binary(&Cw20ExecuteMsg::Transfer {
@@ -573,6 +578,21 @@ fn withdraw(deps: DepsMut, env: Env, info: MessageInfo) -> Result<Response, Cont
         let amount = lock.amount;
         lock.amount = Uint128::zero();
         LOCKED.save(deps.storage, sender.clone(), &lock, env.block.height)?;
+
+        // When assets are unlocked, a lock can be withdrawn before it expired. Its remaining decaying
+        // voting power and slope are still part of the total, so they need to be removed as well
+        // (same as blacklisting). Must be read before the user's checkpoint is zeroed below.
+        let mut reduce_power = Uint128::zero();
+        let mut old_slope = Uint128::zero();
+        if lock.end > cur_period {
+            if let Some((_, point)) = fetch_last_checkpoint(deps.storage, &sender, cur_period)? {
+                reduce_power = calc_voting_power(&point, cur_period);
+                if point.end > cur_period {
+                    cancel_scheduled_slope(deps.storage, point.slope, point.end)?;
+                    old_slope = point.slope;
+                }
+            }
+        }
 
         // We need to checkpoint and eliminate the slope influence on a future lock
         HISTORY.save(
@@ -593,9 +613,9 @@ fn withdraw(deps: DepsMut, env: Env, info: MessageInfo) -> Result<Response, Cont
             env.clone(),
             None,
             None,
-            None,
+            Some(reduce_power),
             Some(amount),
-            Default::default(),
+            old_slope,
             Default::default(),
         )?;
 
@@ -851,6 +871,7 @@ fn execute_update_config(
     info: MessageInfo,
     new_guardian: Option<String>,
     push_update_contracts: Option<Vec<String>>,
+    assets_unlocked: Option<bool>,
 ) -> Result<Response, ContractError> {
     let mut cfg = CONFIG.load(deps.storage)?;
 
@@ -867,6 +888,10 @@ fn execute_update_config(
             .iter()
             .map(|c| deps.api.addr_validate(c))
             .collect::<StdResult<Vec<_>>>()?;
+    }
+
+    if let Some(assets_unlocked) = assets_unlocked {
+        cfg.assets_unlocked = assets_unlocked;
     }
 
     CONFIG.save(deps.storage, &cfg)?;
@@ -933,6 +958,7 @@ pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> Result<Binary, ContractErro
                     .into_iter()
                     .map(|a| a.to_string())
                     .collect(),
+                assets_unlocked: config.assets_unlocked,
             })?)
         },
         QueryMsg::Balance {

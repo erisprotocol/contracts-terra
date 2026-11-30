@@ -1155,3 +1155,106 @@ fn marketing_info() {
         .unwrap();
     assert_eq!(marketing_info.logo.unwrap(), LogoInfo::Url("example.com/logo.svg".to_string()));
 }
+
+#[test]
+fn assets_unlocked() {
+    let mut router = mock_app();
+    let router_ref = &mut router;
+    let owner = Addr::unchecked("owner");
+    let helper = Helper::init(router_ref, owner.clone());
+
+    helper.mint_xastro(router_ref, "user", 100);
+    helper.mint_xastro(router_ref, "user2", 100);
+    helper.mint_xastro(router_ref, "user3_funded", 100);
+
+    // Default config: locked
+    let cfg: ConfigResponse =
+        router_ref.wrap().query_wasm_smart(&helper.voting_instance, &QueryMsg::Config {}).unwrap();
+    assert!(!cfg.assets_unlocked);
+
+    helper.create_lock(router_ref, "user", MAX_LOCK_TIME, 50f32).unwrap();
+    helper.create_lock(router_ref, "user2", WEEK * 10, 50f32).unwrap();
+
+    let err = helper.withdraw(router_ref, "user").unwrap_err();
+    assert_eq!(err.root_cause().to_string(), "The lock time has not yet expired");
+
+    let unlock = |v: Option<bool>| ExecuteMsg::UpdateConfig {
+        new_guardian: None,
+        push_update_contracts: None,
+        assets_unlocked: v,
+    };
+
+    // Only owner can unlock
+    let err = router_ref
+        .execute_contract(Addr::unchecked("random"), helper.voting_instance.clone(), &unlock(Some(true)), &[])
+        .unwrap_err();
+    assert_eq!(err.root_cause().to_string(), "Unauthorized");
+
+    router_ref
+        .execute_contract(owner.clone(), helper.voting_instance.clone(), &unlock(Some(true)), &[])
+        .unwrap();
+    let cfg: ConfigResponse =
+        router_ref.wrap().query_wasm_smart(&helper.voting_instance, &QueryMsg::Config {}).unwrap();
+    assert!(cfg.assets_unlocked);
+
+    // None keeps the current value
+    router_ref
+        .execute_contract(owner.clone(), helper.voting_instance.clone(), &unlock(None), &[])
+        .unwrap();
+    let cfg: ConfigResponse =
+        router_ref.wrap().query_wasm_smart(&helper.voting_instance, &QueryMsg::Config {}).unwrap();
+    assert!(cfg.assets_unlocked);
+
+    // All deposit paths are blocked
+    let err = helper.create_lock(router_ref, "user3_funded", WEEK * 3, 1f32).unwrap_err();
+    assert_eq!(err.root_cause().to_string(), "Assets are unlocked: deposits are disabled");
+    let err = helper.extend_lock_amount(router_ref, "user", 1f32).unwrap_err();
+    assert_eq!(err.root_cause().to_string(), "Assets are unlocked: deposits are disabled");
+    let err = helper.deposit_for(router_ref, "user", "user2", 1f32).unwrap_err();
+    assert_eq!(err.root_cause().to_string(), "Assets are unlocked: deposits are disabled");
+
+    // Early withdraw works for a non-expired lock
+    helper.withdraw(router_ref, "user").unwrap();
+    helper.check_xastro_balance(router_ref, "user", 100);
+    helper.check_xastro_balance(router_ref, helper.voting_instance.as_str(), 50);
+    assert_eq!(helper.query_user_vp(router_ref, "user").unwrap(), 0.0);
+
+    // Second withdraw fails
+    let err = helper.withdraw(router_ref, "user").unwrap_err();
+    assert_eq!(err.root_cause().to_string(), "Lock does not exist");
+
+    helper.withdraw(router_ref, "user2").unwrap();
+    helper.check_xastro_balance(router_ref, "user2", 100);
+    helper.check_xastro_balance(router_ref, helper.voting_instance.as_str(), 0);
+    assert_eq!(helper.query_user_vp(router_ref, "user2").unwrap(), 0.0);
+
+    // Total voting power must not keep stale slopes of early-withdrawn locks
+    assert_eq!(helper.query_total_vp(router_ref).unwrap(), 0.0);
+    router_ref.update_block(next_block);
+    router_ref.update_block(|block| block.time = block.time.plus_seconds(WEEK * 2));
+    assert_eq!(helper.query_total_vp(router_ref).unwrap(), 0.0);
+
+    // Re-locking restores normal behaviour
+    router_ref
+        .execute_contract(owner, helper.voting_instance.clone(), &unlock(Some(false)), &[])
+        .unwrap();
+    helper.create_lock(router_ref, "user3_funded", MAX_LOCK_TIME, 10f32).unwrap();
+    let err = helper.withdraw(router_ref, "user3_funded").unwrap_err();
+    assert_eq!(err.root_cause().to_string(), "The lock time has not yet expired");
+    assert!(helper.query_total_vp(router_ref).unwrap() > 0.0);
+    assert_eq!(
+        helper.query_exact_total_vp(router_ref).unwrap(),
+        helper.query_exact_user_vp(router_ref, "user3_funded").unwrap()
+    );
+
+    // Move past the original end of the early-withdrawn user2 lock: its cancelled slope change
+    // must not be subtracted from the remaining locks.
+    router_ref.update_block(next_block);
+    router_ref.update_block(|block| block.time = block.time.plus_seconds(WEEK * 12));
+    // trigger total checkpoint
+    helper.extend_lock_amount(router_ref, "user3_funded", 1f32).unwrap();
+    assert_eq!(
+        helper.query_exact_total_vp(router_ref).unwrap(),
+        helper.query_exact_user_vp(router_ref, "user3_funded").unwrap()
+    );
+}
