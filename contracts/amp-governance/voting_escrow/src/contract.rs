@@ -664,7 +664,7 @@ fn get_push_update_msgs(
                     contract_addr: contract.to_string(),
                     msg: to_json_binary(&PushExecuteMsg::UpdateVote {
                         user: sender.to_string(),
-                        lock_info: lock_info.clone(),
+                        lock_info: lock_info.clone().into(),
                     })?,
                     funds: vec![],
                 }))

@@ -100,8 +100,37 @@ pub enum ExecuteMsg {
 pub enum PushExecuteMsg {
     UpdateVote {
         user: String,
-        lock_info: LockInfoResponse,
+        lock_info: PushLockInfo,
     },
+}
+
+/// Lock info sent to the push_update_contracts.
+/// Receivers parse it with `deny_unknown_fields` (cw_serde), so this field set is frozen:
+/// adding a field breaks every deployed receiver (and with it every lock / withdraw).
+/// Extend [`LockInfoResponse`] (query only) instead.
+#[cw_serde]
+pub struct PushLockInfo {
+    pub amount: Uint128,
+    pub coefficient: Decimal,
+    pub start: u64,
+    pub end: u64,
+    pub slope: Uint128,
+    pub fixed_amount: Uint128,
+    pub voting_power: Uint128,
+}
+
+impl From<LockInfoResponse> for PushLockInfo {
+    fn from(l: LockInfoResponse) -> Self {
+        PushLockInfo {
+            amount: l.amount,
+            coefficient: l.coefficient,
+            start: l.start,
+            end: l.end,
+            slope: l.slope,
+            fixed_amount: l.fixed_amount,
+            voting_power: l.voting_power,
+        }
+    }
 }
 
 /// This structure describes a CW20 hook message.
@@ -240,7 +269,9 @@ pub struct LockInfoResponse {
     /// End time for the vAMP position decay
     pub end: u64,
 
-    /// End time for the vAMP position decay in unix seconds
+    /// End time for the vAMP position decay in unix seconds.
+    /// Not part of the push update, default keeps receivers compatible with the original format.
+    #[serde(default)]
     pub end_s: u64,
     /// Slope at which a staker's vAMP balance decreases over time
     pub slope: Uint128,
@@ -373,4 +404,55 @@ pub fn get_lock_info(
         },
     )?;
     Ok(lock_info)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cosmwasm_std::{from_json, to_json_binary};
+
+    /// Lock info as understood by the deployed gauges (1.4.0, before end_s was added).
+    #[cw_serde]
+    struct LegacyLockInfo {
+        amount: Uint128,
+        coefficient: Decimal,
+        start: u64,
+        end: u64,
+        slope: Uint128,
+        fixed_amount: Uint128,
+        voting_power: Uint128,
+    }
+
+    #[cw_serde]
+    enum LegacyGaugeExecuteMsg {
+        UpdateVote {
+            user: String,
+            lock_info: LegacyLockInfo,
+        },
+    }
+
+    #[test]
+    fn push_update_is_compatible_with_all_gauge_versions() {
+        let lock_info = LockInfoResponse {
+            amount: Uint128::new(100),
+            coefficient: Decimal::one(),
+            start: 1,
+            end: 10,
+            end_s: 123,
+            slope: Uint128::new(5),
+            fixed_amount: Uint128::new(50),
+            voting_power: Uint128::new(40),
+        };
+        let msg = to_json_binary(&PushExecuteMsg::UpdateVote {
+            user: "user".to_string(),
+            lock_info: lock_info.into(),
+        })
+        .unwrap();
+
+        // deployed gauges (deny_unknown_fields, without end_s)
+        from_json::<LegacyGaugeExecuteMsg>(&msg).unwrap();
+        // gauges built from the current code
+        from_json::<crate::amp_gauges::ExecuteMsg>(&msg).unwrap();
+        from_json::<crate::prop_gauges::ExecuteMsg>(&msg).unwrap();
+    }
 }
