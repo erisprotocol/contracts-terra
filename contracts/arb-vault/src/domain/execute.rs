@@ -242,6 +242,7 @@ pub fn execute_unbond_user(
             withdraw_amount,
             Decimal::one(),
             Uint128::zero(),
+            false,
         )?
     } else {
         let fee_config = state.fee_config.load(deps.storage)?;
@@ -294,7 +295,9 @@ pub fn execute_withdraw_unbonding_immediate(
 
     let withdraw_amount = unbond_history.amount_asset;
 
-    let withdraw_pool_fee_factor = unbond_history.pool_fee_factor(env.block.time.seconds());
+    let current_time = env.block.time.seconds();
+    let withdraw_pool_fee_factor = unbond_history.pool_fee_factor(current_time);
+    let matured = unbond_history.release_time <= current_time;
     let response = create_withdraw_msgs(
         &deps.querier,
         deps.storage,
@@ -305,6 +308,7 @@ pub fn execute_withdraw_unbonding_immediate(
         withdraw_amount,
         withdraw_pool_fee_factor,
         withdraw_amount,
+        matured,
     )?;
 
     state.unbond_history.remove(deps.storage, key);
@@ -341,6 +345,7 @@ pub fn execute_withdraw_unbonded(deps: DepsMut, env: Env, info: MessageInfo) -> 
         withdraw_amount,
         Decimal::zero(),
         withdraw_amount,
+        true,
     )?;
 
     // remove elements
@@ -362,6 +367,7 @@ fn create_withdraw_msgs(
     withdraw_amount: Uint128,
     withdraw_pool_fee_factor: Decimal,
     take_from_locked: Uint128,
+    matured: bool,
 ) -> ContractResult {
     if withdraw_amount.is_zero() {
         return Err(ContractError::NoWithdrawableAsset {});
@@ -372,8 +378,14 @@ fn create_withdraw_msgs(
     let locked_after = balance_locked.balance.checked_sub(take_from_locked).unwrap_or_default();
     let available_amount = config.query_utoken_amount(querier, env)?;
 
-    // can only take immediate from not locked amount
-    let takeable = available_amount.checked_sub(locked_after).unwrap_or_default();
+    let takeable = if matured {
+        // a matured request only needs enough cash for itself. It must not wait for requests that
+        // are not due yet, those are covered by the LSD unbondings that are still in progress.
+        available_amount
+    } else {
+        // can only take immediate from not locked amount
+        available_amount.checked_sub(locked_after).unwrap_or_default()
+    };
 
     if takeable < withdraw_amount {
         return Err(ContractError::NotEnoughAssetsInThePool {});

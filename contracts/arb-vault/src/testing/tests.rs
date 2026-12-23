@@ -2170,3 +2170,62 @@ fn query_utoken(deps: Deps) -> Uint128 {
     let response = query_user_info(deps, mock_env(), "share_user".to_string()).unwrap();
     response.utoken_amount
 }
+
+#[test]
+fn withdraw_unbonded_matured_not_blocked_by_unmatured_requests() {
+    // user001: 120 locked, released at 101
+    let (mut deps, _res) = _unbonding_slow_120();
+
+    // user002: 10 locked at 51, released at 151
+    let lptoken_cw20 = mock_info("lptoken", &[]);
+    let unbond = ExecuteMsg::Receive(Cw20ReceiveMsg {
+        amount: Uint128::new(10_000000u128),
+        sender: "user002".to_string(),
+        msg: to_json_binary(&Cw20HookMsg::Unbond {
+            immediate: Some(false),
+        })
+        .unwrap(),
+    });
+    execute(deps.as_mut(), _mock_env_at_timestamp(51), lptoken_cw20, unbond).unwrap();
+
+    let state = crate::state::State::default();
+    assert_eq!(state.balance_locked.load(&deps.storage).unwrap().balance.u128(), 130_000000u128);
+
+    // vault holds less cash (125) than all open requests (130), but enough for the matured one
+    deps.querier.set_bank_balances(&[coin(125_000000u128, "utoken")]);
+
+    let user001 = mock_info("user001", &[]);
+    let user002 = mock_info("user002", &[]);
+    let at_120 = _mock_env_at_timestamp(120);
+    let at_200 = _mock_env_at_timestamp(200);
+
+    // matured request is paid, it does not wait for user002's request that is not due yet
+    let res = execute(deps.as_mut(), at_120.clone(), user001, ExecuteMsg::WithdrawUnbonded {})
+        .expect("matured request must be paid");
+    assert!(res.attributes.contains(&attr("withdraw_amount", "120000000")));
+    assert_eq!(state.balance_locked.load(&deps.storage).unwrap().balance.u128(), 10_000000u128);
+
+    deps.querier.set_bank_balances(&[coin(5_000000u128, "utoken")]);
+
+    // an unmatured request withdrawn immediately still can not use locked cash
+    let err = execute(
+        deps.as_mut(),
+        at_120,
+        user002.clone(),
+        ExecuteMsg::WithdrawImmediate {
+            id: 1,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, ContractError::NotEnoughAssetsInThePool {});
+
+    // a matured request still needs enough cash for itself
+    let err = execute(deps.as_mut(), at_200.clone(), user002.clone(), ExecuteMsg::WithdrawUnbonded {})
+        .unwrap_err();
+    assert_eq!(err, ContractError::NotEnoughAssetsInThePool {});
+
+    deps.querier.set_bank_balances(&[coin(10_000000u128, "utoken")]);
+    let res = execute(deps.as_mut(), at_200, user002, ExecuteMsg::WithdrawUnbonded {}).unwrap();
+    assert!(res.attributes.contains(&attr("withdraw_amount", "10000000")));
+    assert_eq!(state.balance_locked.load(&deps.storage).unwrap().balance.u128(), 0u128);
+}

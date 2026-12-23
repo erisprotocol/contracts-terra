@@ -869,7 +869,7 @@ dependencies = [
 
 [[package]]
 name = "eris-arb-vault"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "anyhow",
  "astroport 2.0.0 (git+https://github.com/astroport-fi/astroport-core.git?rev=bc68bb65cc2f7d5916c1f0ea41de3b19b5b63b62)",
